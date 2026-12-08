@@ -86,9 +86,15 @@ final class JsSandbox {
         boolean launched;
         boolean ready;
         long started;
+        /** This instance's token, as the page passes it back: a replaced worker's late message mustn't reach it. */
+        final String token;
         final Watchdog watchdog = new Watchdog();
         final ArrayDeque<JSONObject> waiting = new ArrayDeque<>();
         final Budget sent = new Budget();
+
+        Worker(String token) {
+            this.token = token;
+        }
     }
 
     /** The characters counted in the current second, and those still queued for the other thread. */
@@ -272,7 +278,7 @@ final class JsSandbox {
         for (String id : ids) {
             JsInstalls.Installed extension = installs.get(id);
             if (extension != null && !workers.containsKey(id)) {
-                workers.put(id, new Worker());
+                workers.put(id, new Worker(nextToken()));
                 api.start(extension);
             }
         }
@@ -294,6 +300,8 @@ final class JsSandbox {
     /** Makes the WebView, counted first in case it, or a script, takes Spotify down. */
     private void create(List<String> ids) {
         // Even when refused: an extension that keeps taking Spotify down must still go when the registry drops it.
+        // Not dependent on a WebView: the registry check still runs when this returns at the crash limit and
+        // no worker can ping() to schedule the next one, so a removal reaches a Spotify that stays open.
         if (installs.checkDue()) checker.accept(context);
         int crashes = Extensions.preferences(context).getInt(CRASHES, 0);
         if (crashes >= MAX_CRASHES) {
@@ -362,10 +370,13 @@ final class JsSandbox {
     public static final class SpicetifyHost {
         private final JsSandbox sandbox;
         private final int generation;
+        /** A number unique to the worker this door belongs to, so a replaced worker's late callback is ignored. */
+        private final int token;
 
-        private SpicetifyHost(JsSandbox sandbox, int generation) {
+        private SpicetifyHost(JsSandbox sandbox, int generation, int token) {
             this.sandbox = sandbox;
             this.generation = generation;
+            this.token = token;
         }
 
         @JavascriptInterface
@@ -391,11 +402,16 @@ final class JsSandbox {
         }
 
         @JavascriptInterface
-        public void failed(String key, String reason) {
+        public void failed(String key, String reason, String token) {
             sandbox.thread.post(sandbox.guarded(() -> {
-                if (generation == sandbox.generation) sandbox.failed(key, reason);
+                // The token, not only the WebView generation: if another extension stays on while this one is
+                // restarted, the generation doesn't change and an error from the replaced worker could halt the
+                // replacement before it reports ready. The token comes from the page's start() call, which
+                // knows which worker the error was queued for.
+                if (generation == sandbox.generation) sandbox.failed(key, reason, token);
             }));
         }
+
     }
 
     private void message(String key, String json) {
@@ -454,7 +470,8 @@ final class JsSandbox {
         }
         worker.launched = true;
         worker.started = SystemClock.uptimeMillis();
-        evaluate("start(" + JSONObject.quote(id) + "," + JSONObject.quote(source) + ")");
+        evaluate("start(" + JSONObject.quote(id) + "," + JSONObject.quote(source) + ","
+                + JSONObject.quote(worker.token) + ")");
     }
 
     private void ready(String id, Worker worker) {
@@ -520,14 +537,25 @@ final class JsSandbox {
     }
 
     /** The host page's news of a worker: a flood stops it, and so does a script that won't load. */
-    private void failed(String key, String reason) {
+    /** A number no earlier worker had, so a replaced worker's callbacks can be told apart.
+     *  In the page's scope, the probe is started and failed under this one token. */
+    private static int workerTokens;
+
+    /** A number no earlier worker had, so a replaced worker's callbacks can be told apart. */
+    private static String nextToken() {
+        return "w" + (++workerTokens);
+    }
+
+    private void failed(String key, String reason, String token) {
         if (JsScripts.PROBE_KEY.equals(key)) {
             unsandboxable = true;
             fail("This phone's WebView can't sandbox extensions");
             return;
         }
         Worker worker = workers.get(key);
-        if (worker == null || !worker.launched) return;
+        // Only the current worker's errors count: one a restart replaced was queued for a worker that's gone,
+        // and halting on it would stop the replacement.
+        if (worker == null || !worker.launched || !worker.token.equals(token)) return;
         if (JsScripts.FLOOD.equals(reason)) {
             halt(key, "Stopped: it sent too many messages");
         } else if (!worker.ready) {

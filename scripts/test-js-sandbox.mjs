@@ -184,7 +184,7 @@ function host() {
     performance: { now: () => now },
     SpicetifyHost: {
       message: (key, json) => messages.push([key, json]),
-      failed: (key, reason) => failures.push([key, reason]),
+      failed: (key, reason, token) => failures.push([key, reason]),
     },
   });
   vm.runInContext(script("HOST"), context);

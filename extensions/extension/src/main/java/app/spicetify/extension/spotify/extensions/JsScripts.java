@@ -15,6 +15,8 @@ final class JsScripts {
     static final String FLOOD = "Sent too many messages";
     /** The probe's key, which no extension id can be. */
     static final String PROBE_KEY = "!probe";
+    /** The probe's token, which the sandbox treats as its own: it has no worker to replace. */
+    static final String PROBE_TOKEN = "!probe";
 
     /** The page: starts, stops and relays the workers. Its keys are its own, so a script can't use another's. */
     static final String HOST = """
@@ -36,20 +38,20 @@ final class JsScripts {
               }
               if (++entry.count <= 1000) return false;
               stop(key);
-              SpicetifyHost.failed(key, "Sent too many messages");
+              SpicetifyHost.failed(key, "Sent too many messages", entry.token);
               return true;
             }
 
-            function start(key, url) {
+            function start(key, url, token) {
               stop(key);
               let worker;
               try {
                 worker = new Worker(url);
               } catch (error) {
-                SpicetifyHost.failed(key, String(error).slice(0, 200));
+                SpicetifyHost.failed(key, String(error).slice(0, 200), token);
                 return;
               }
-              const entry = { worker, since: 0, count: 0 };
+              const entry = { worker, since: 0, count: 0, token };
               workers.set(key, entry);
               worker.onmessage = ({ data }) => {
                 if (workers.get(key) !== entry || flooded(key, entry)) return;
@@ -58,7 +60,9 @@ final class JsScripts {
               worker.onerror = (event) => {
                 event.preventDefault();
                 if (workers.get(key) !== entry || flooded(key, entry)) return;
-                SpicetifyHost.failed(key, String(event.message || "Script error").slice(0, 200));
+                // The token is passed, not the current entry's: an error already queued by a worker that a
+                // restart replaced must be ignored, and the page's own entry may be the replacement by now.
+                SpicetifyHost.failed(key, String(event.message || "Script error").slice(0, 200), token);
               };
             }
 
@@ -222,7 +226,7 @@ final class JsScripts {
     static String page() {
         return "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"" + CSP
                 + "\"><script>" + HOST + "start(\"" + PROBE_KEY + "\", \"" + url(PROBE.getBytes(StandardCharsets.UTF_8))
-                + "\");</script>";
+                + "\", \"" + PROBE_TOKEN + "\");</script>";
     }
 
     /** The worker for one extension: the prelude, then its script, as one base64 data: URL. */
